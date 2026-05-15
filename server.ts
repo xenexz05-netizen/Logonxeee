@@ -484,31 +484,19 @@ async function startBot() {
 }
 
 async function setupServer() {
-  app.get("/api/health", (req, res) => res.json({ status: "ok" }));
-
-  app.get("/api/system-status", (req, res) => {
-    res.json({
-      env: {
-        DATABASE_URL: !!DATABASE_URL,
-        POOL_ACTIVE: !!pool,
-        LOG_CHANNEL: !!LOG_CHANNEL_ID,
-        ADMIN_ID: !!ADMIN_ID,
-      },
-      bot_connected: client?.connected || false,
-      logs: logs
-    });
+  app.options("*", (req, res) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Range");
+    res.status(200).end();
   });
+
+  app.get("/api/health", (req, res) => res.json({ status: "ok" }));
 
   app.get("/api/pushinfo", async (req, res) => {
     const info = await db.getPushInfo();
     res.setHeader("Content-Type", "text/plain");
     res.send(info ? info.content : "No announcements at this time.");
-  });
-
-  app.get("/api/debug-query", async (req, res) => {
-    db.all('SELECT file_id, file_size FROM files LIMIT 5', (err: any, rows: any) => {
-        res.json({err, rows});
-    });
   });
 
   app.get("/api/file-info/:id", async (req, res) => {
@@ -525,8 +513,20 @@ async function setupServer() {
     try {
       const msgId = Number(file.msg_id);
       const chatId = file.chat_id;
-      let peer = chatId;
-      try { peer = await client.getInputEntity(chatId); } catch {}
+      
+      let peer: any;
+      try {
+        peer = await client.getInputEntity(chatId);
+      } catch {
+        try {
+          const numId = BigInt(chatId);
+          peer = await client.getInputEntity(numId);
+        } catch {
+          return res.status(500).send(
+            "Cannot resolve chat entity. Ensure the bot is a member of the source chat."
+          );
+        }
+      }
 
       const messages = await client.getMessages(peer, { ids: [msgId] });
       const message = messages[0];
@@ -536,12 +536,23 @@ async function setupServer() {
       const fileSize = Number(file.file_size);
       const range = req.headers.range;
 
-      if (isDownload) res.setHeader("Content-Disposition", `attachment; filename="${file.file_name}"`);
-      res.setHeader("Content-Type", file.mime_type || "application/octet-stream");
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Access-Control-Allow-Headers", "Range");
+      res.setHeader("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges");
+      res.setHeader("Cache-Control", "no-cache, no-store");
       res.setHeader("Accept-Ranges", "bytes");
 
+      if (isDownload) res.setHeader("Content-Disposition", `attachment; filename="${file.file_name}"`);
+      res.setHeader("Content-Type", file.mime_type || "application/octet-stream");
+
       let start = 0, end = fileSize - 1;
-      if (range) {
+
+      if (isDownload && !range && fileSize > 0) {
+        start = 0;
+        end = fileSize - 1;
+        res.setHeader("Content-Length", fileSize);
+        res.status(200);
+      } else if (range) {
         const parts = range.replace(/bytes=/, "").split("-");
         start = parseInt(parts[0], 10);
         end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
@@ -550,58 +561,74 @@ async function setupServer() {
       }
 
       const total = (end - start) + 1;
-      res.setHeader("Content-Length", total);
+      if (fileSize > 0) {
+        res.setHeader("Content-Length", total);
+      }
 
       console.log(`[Stream] Requesting file ${fileId} | Msg: ${msgId} | Chat: ${chatId}`);
       console.log(`[Stream] Serving ${isDownload ? "Download" : "Stream"}: ${start}-${end}/${fileSize} (${total} bytes)`);
 
-      const chunkSize = 512 * 1024;
-      const startOffset = start - (start % chunkSize);
+      const isPhoto = !!(message.media as any).photo;
+      const isDocument = !!(message.media as any).document;
+      if (!isPhoto && !isDocument) {
+        return res.status(400).send("Unsupported media type");
+      }
+
+      let fileLocation: any;
+      if (isDocument) {
+        const doc = (message.media as any).document;
+        fileLocation = new Api.InputDocumentFileLocation({
+          id: doc.id,
+          accessHash: doc.accessHash,
+          fileReference: doc.fileReference,
+          thumbSize: "",
+        });
+      } else {
+        const photo = (message.media as any).photo;
+        const photoSizes = photo.sizes;
+        const largest = photoSizes[photoSizes.length - 1];
+        fileLocation = new Api.InputPhotoFileLocation({
+          id: photo.id,
+          accessHash: photo.accessHash,
+          fileReference: photo.fileReference,
+          thumbSize: largest.type,
+        });
+      }
+
+      const CHUNK_SIZE = 1024 * 1024; // 1MB
+      const alignedStart = Math.floor(start / CHUNK_SIZE) * CHUNK_SIZE;
 
       const iterator = client.iterDownload({
-        file: message.media,
-        offset: bigInt(startOffset),
-        requestSize: chunkSize,
-        fileSize: bigInt(fileSize)
+        file: fileLocation,
+        offset: bigInt(alignedStart),
+        limit: Math.ceil((end - alignedStart + 1) / CHUNK_SIZE),
+        requestSize: CHUNK_SIZE,
       });
 
       let bytesSent = 0;
-      let isFirstChunk = true;
+      let skipBytes = start - alignedStart;
 
       try {
         for await (const chunk of iterator) {
           if (res.destroyed) break;
-          
-          let toWrite = chunk;
-          
-          if (isFirstChunk) {
-             const skip = start - startOffset;
-             if (skip > 0) {
-                 toWrite = toWrite.slice(skip);
-             }
-             isFirstChunk = false;
+          let toWrite = Buffer.from(chunk);
+
+          if (skipBytes > 0) {
+            toWrite = toWrite.slice(skipBytes);
+            skipBytes = 0;
           }
 
-          if (bytesSent + toWrite.length > total) {
-             const neededBytes = total - bytesSent;
-             toWrite = toWrite.slice(0, neededBytes);
+          const remaining = total - bytesSent;
+          if (toWrite.length > remaining) {
+            toWrite = toWrite.slice(0, remaining);
           }
 
-          const canContinue = res.write(toWrite);
+          const ok = res.write(toWrite);
           bytesSent += toWrite.length;
 
-          if (!canContinue) {
-             await new Promise<void>((resolve) => {
-               res.once("drain", resolve);
-             });
-          }
-
-          if (bytesSent >= total) {
-            break;
-          }
+          if (!ok) await new Promise(r => res.once("drain", r));
+          if (bytesSent >= total) break;
         }
-        
-        console.log(`[Stream] Request finished. Sent ${bytesSent} bytes`);
         res.end();
       } catch (innerError: any) {
         console.error("[Stream] Iterator error:", innerError);
@@ -614,8 +641,38 @@ async function setupServer() {
     }
   };
 
-  app.get("/download/:id", (req, res) => handleFileRequest(req, res, true));
   app.get("/api/stream/:id", (req, res) => handleFileRequest(req, res, false));
+
+  app.get("/api/debug-query", async (req, res) => {
+    try {
+      if (pool) {
+        const result = await pool.query("SELECT id, file_size FROM files LIMIT 5");
+        res.json({ rows: result.rows });
+      } else {
+        const rows = Object.entries(dbData.messages)
+          .slice(0, 5)
+          .map(([id, v]: any) => ({ id, file_size: v.file_size }));
+        res.json({ rows });
+      }
+    } catch (e: any) {
+      res.json({ error: e.message });
+    }
+  });
+
+  app.get("/api/system-status", (req, res) => {
+    res.json({
+      env: {
+        DATABASE_URL: !!DATABASE_URL,
+        POOL_ACTIVE: !!pool,
+        LOG_CHANNEL: !!LOG_CHANNEL_ID,
+        ADMIN_ID: !!ADMIN_ID,
+      },
+      bot_connected: client?.connected || false,
+      logs: logs
+    });
+  });
+
+  app.get("/download/:id", (req, res) => handleFileRequest(req, res, true));
 
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({ server: { middlewareMode: true }, appType: "spa" });

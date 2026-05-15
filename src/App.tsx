@@ -151,17 +151,18 @@ const StreamPage = () => {
               <video 
                 controls 
                 preload="metadata" 
+                src={streamUrl}
+                crossOrigin="anonymous"
                 className="w-full h-auto max-h-[70vh] rounded-xl drop-shadow-md brightness-105 contrast-[1.05]"
                 style={{ imageRendering: 'high-quality', filter: 'brightness(1.05) contrast(1.05) saturate(1.1) drop-shadow(0 4px 3px rgba(0,0,0,0.07))' }}
               >
-                <source src={streamUrl} type={fileInfo.mime_type} />
                 Your browser does not support the video tag.
               </video>
             ) : fileType === "audio" ? (
               <div className="w-full py-20 px-8 flex flex-col items-center gap-8">
                 <Music className="w-24 h-24 text-neon-green animate-pulse" />
-                <audio controls className="w-full">
-                  <source src={streamUrl} type={fileInfo.mime_type} />
+                <audio controls className="w-full" src={streamUrl}>
+                  Your browser does not support the audio tag.
                 </audio>
               </div>
             ) : fileType === "image" ? (
